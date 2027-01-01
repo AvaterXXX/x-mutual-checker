@@ -8,6 +8,22 @@
   const DELAY_MAX = 7000;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const RESERVED_PATHS = new Set([
+    'home', 'explore', 'notifications', 'messages', 'search', 'settings', 'compose',
+    'i', 'lists', 'bookmarks', 'communities', 'jobs', 'grok', 'premium', 'login',
+    'logout', 'signup', 'tos', 'privacy', 'intent', 'share', 'hashtag', 'download',
+    'about', 'help', 'spaces', 'articles', 'chat', 'calls', 'history', 'analytics',
+    'ads', 'verified', 'organizations', 'live', 'moments', 'connect_people',
+  ]);
+  const HANDLE_RE = /^[A-Za-z0-9_]{1,30}$/;
+  const SKIP_FOLLOW_ARIA_RE =
+    /(?:unblock|block|pending|cancel follow request|subscribe|subscribed|notify|message|chat|call|grok|more|屏蔽|封鎖|ブロック|차단|关注请求|跟隨請求|订阅|訂閱|サブスク|구독|通知|私信|聊天|呼叫|更多)/i;
+  const UNFOLLOW_CONFIRM_RE =
+    /^(?:unfollow|取消关注|取消跟隨|フォロー解除|フォローを解除|언팔로우|dejar de seguir|se désabonner|entfolgen|deixar de seguir|отписаться|smetti di seguire|ontvolgen|takibi bırak|bỏ theo dõi)$/i;
+  const CANCEL_BTN_RE = /^(?:cancel|close|取消|关闭|關閉|キャンセル|취소|cerrar|annuler|abbrechen|fechar|отмена)$/i;
+
+  let cachedHandle = null;
+  let extDead = false;
 
   // 兜底取关的后台标签页：自动点“正在关注 → 取消关注”
   const autoId = new URLSearchParams(location.search).get('xmf_unfollow');
@@ -38,41 +54,146 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   };
 
+  function cleanHandle(raw) {
+    if (!raw) return null;
+    const h = String(raw).trim().replace(/^[@/]+/, '').split(/[/?#]/)[0];
+    if (!h || !HANDLE_RE.test(h) || RESERVED_PATHS.has(h.toLowerCase())) return null;
+    return h;
+  }
+
   function getViewerId() {
     const m = document.cookie.match(/(?:^|;\s*)twid=([^;]+)/);
     if (!m) return null;
     const mm = decodeURIComponent(m[1]).match(/u=(\d+)/);
     return mm ? mm[1] : null;
   }
+  function getMyHandleFromDom() {
+    // 1. 旧版 client-web
+    const legacy = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+    const legacyHandle = legacy && cleanHandle(legacy.getAttribute('href'));
+    if (legacyHandle) return legacyHandle;
+
+    // 2. 新版 x-web：左侧 <nav> 里的单段非保留路径链接，以及左侧栏底部账号菜单按钮里的 <img alt="@handle">
+    const skipScope = 'main, aside, #xmf-root, [role="dialog"], [role="alertdialog"]';
+    const navHandles = [];
+    for (const nav of document.querySelectorAll('nav')) {
+      if (nav.closest(skipScope)) continue;
+      for (const a of nav.querySelectorAll('a[href^="/"]')) {
+        const href = (a.getAttribute('href') || '').split(/[?#]/)[0].replace(/\/+$/, '');
+        if (!href || href.indexOf('/', 1) !== -1) continue;
+        const h = cleanHandle(href);
+        if (h) navHandles.push(h);
+      }
+    }
+    const menuHandles = [];
+    for (const img of document.querySelectorAll('button img[alt^="@"]')) {
+      if (img.closest(skipScope)) continue;
+      const h = cleanHandle(img.getAttribute('alt'));
+      if (h) menuHandles.push(h);
+    }
+    for (const mh of menuHandles) {
+      if (navHandles.some((nh) => nh.toLowerCase() === mh.toLowerCase())) return mh;
+    }
+    if (menuHandles.length) return menuHandles[0];
+    if (navHandles.length) return navHandles[navHandles.length - 1];
+    return null;
+  }
   function getMyHandle() {
-    const a = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-    return a ? a.getAttribute('href').replace(/^\//, '') : null;
+    const domHandle = getMyHandleFromDom();
+    if (domHandle) {
+      cachedHandle = domHandle;
+      return domHandle;
+    }
+    return cleanHandle(cachedHandle);
   }
 
   async function waitFor(sel, ms) {
+    return waitForFn(() => document.querySelector(sel), ms);
+  }
+  async function waitForFn(fn, ms) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-      const el = document.querySelector(sel);
-      if (el) return el;
+      const v = fn();
+      if (v) return v;
       await sleep(250);
+    }
+    return null;
+  }
+
+  function findProfileFollowBtn(id, screenName, wantFollowing) {
+    const legacy = document.querySelector(`[data-testid="${id}-${wantFollowing ? 'unfollow' : 'follow'}"]`);
+    if (legacy) return legacy;
+    if (!screenName) return null;
+    const target = '@' + screenName.toLowerCase();
+    const scope = document.querySelector('main') || document;
+    for (const btn of scope.querySelectorAll('button[aria-label]')) {
+      if (btn.closest('#xmf-root, [role="dialog"], [role="alertdialog"]')) continue;
+      const label = (btn.getAttribute('aria-label') || '').trim();
+      if (!label.toLowerCase().includes(target)) continue;
+      if (SKIP_FOLLOW_ARIA_RE.test(label)) continue;
+      const hasDialog = btn.getAttribute('aria-haspopup') === 'dialog';
+      if (wantFollowing ? hasDialog : !hasDialog) return btn;
+    }
+    return null;
+  }
+
+  function findUnfollowConfirmBtn(expectedLabel) {
+    const legacy = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+    if (legacy) return legacy;
+    for (const dlg of document.querySelectorAll('[role="alertdialog"], [role="dialog"]')) {
+      if (dlg.hidden || dlg.closest('#xmf-root')) continue;
+      const btns = [...dlg.querySelectorAll('button')].filter((b) => {
+        if (b.disabled || b.hidden || b.closest('[hidden]')) return false;
+        try {
+          const cs = getComputedStyle(b);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+        } catch {}
+        return true;
+      });
+      if (!btns.length) continue;
+      if (expectedLabel) {
+        const exact = btns.find((b) => b.textContent.trim().toLowerCase() === expectedLabel.toLowerCase());
+        if (exact) return exact;
+      }
+      const byText = btns.find((b) => UNFOLLOW_CONFIRM_RE.test(b.textContent.trim()));
+      if (byText) return byText;
+      const actionBtns = btns.filter((b) => {
+        const txt = b.textContent.trim();
+        const aria = (b.getAttribute('aria-label') || '').trim();
+        return txt && !CANCEL_BTN_RE.test(txt) && !CANCEL_BTN_RE.test(aria);
+      });
+      if (actionBtns.length === 1) return actionBtns[0];
+      const destructive = actionBtns.find((b) => /destructive|danger|red/i.test(b.className || ''));
+      if (destructive) return destructive;
     }
     return null;
   }
 
   async function autoUnfollow(id) {
     const key = 'xmf_tab_' + id;
+    const screenName = cleanHandle(location.pathname.replace(/^\/+/, '').split('/')[0]) || '';
     let result;
     try {
-      const btn = await waitFor(`[data-testid="${id}-unfollow"]`, 15000);
-      if (!btn) {
-        result = document.querySelector(`[data-testid="${id}-follow"]`)
-          ? { ok: true, note: '本来就没关注' }
-          : { ok: false, error: '找不到“正在关注”按钮' };
+      const found = await waitForFn(() => {
+        const unfollowBtn = findProfileFollowBtn(id, screenName, true);
+        if (unfollowBtn) return { type: 'unfollow', btn: unfollowBtn };
+        const followBtn = findProfileFollowBtn(id, screenName, false);
+        if (followBtn) return { type: 'follow', btn: followBtn };
+        return null;
+      }, 15000);
+      if (!found) {
+        result = { ok: false, error: '找不到“正在关注”按钮' };
+      } else if (found.type === 'follow') {
+        result = { ok: true, note: '本来就没关注' };
       } else {
-        btn.click();
-        const confirmBtn = await waitFor('[data-testid="confirmationSheetConfirm"]', 5000);
+        const rawAria = found.btn.getAttribute('aria-label') || '';
+        const expectedLabel = screenName
+          ? rawAria.replace(new RegExp('@' + screenName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '').trim()
+          : '';
+        found.btn.click();
+        const confirmBtn = await waitForFn(() => findUnfollowConfirmBtn(expectedLabel), 5000);
         if (confirmBtn) confirmBtn.click();
-        const done = await waitFor(`[data-testid="${id}-follow"]`, 8000);
+        const done = await waitForFn(() => findProfileFollowBtn(id, screenName, false), 8000);
         result = done ? { ok: true } : { ok: false, error: '点击后未生效' };
       }
     } catch (e) {
@@ -104,7 +225,6 @@
 
   // ---------- 存储 ----------
   let viewerId = null;
-  let extDead = false;
   const skey = () => 'xmf_' + viewerId;
   // 在 chrome://extensions 重新加载插件后，旧页面里的脚本还在，但 chrome.* 已失效。
   function extAlive() {
@@ -497,6 +617,10 @@
     if (!S.st || R.panel.hidden) return;
     const st = S.st;
     const handle = getMyHandle();
+    if (handle && st.handle !== handle) {
+      st.handle = handle;
+      save();
+    }
     const mutualNow = Math.max(0, (st.lastCount || 0) - (st.nonFollowback || []).length - (st.unknown || 0));
     R.sub.textContent =
       (handle ? '@' + handle + ' · ' : '') +
@@ -887,21 +1011,36 @@
   async function startScan() {
     if (S.scanning || S.bulk) return;
     const handle = getMyHandle();
-    if (!handle) return setProg('没识别到你的账号，等页面加载完再试');
-    const target = '/' + handle + '/following';
-    const onFollowingPage = location.pathname.toLowerCase() === target.toLowerCase();
+    if (handle && S.st && S.st.handle !== handle) {
+      S.st.handle = handle;
+      save();
+    }
+    if (!handle && !viewerId) return setProg('没识别到你的账号，等页面加载完再试');
+    const target = handle ? '/' + handle + '/following' : null;
+    const onFollowingPage = !!(
+      (target && location.pathname.toLowerCase() === target.toLowerCase()) ||
+      (!target && /^\/[^/]+\/following\/?$/i.test(location.pathname))
+    );
     const token = ++SC.token;
     // 进度条的总数：用上次扫描的关注数估算，在自己主页上能读到准确值
-    const domTotal = readFollowingCount(handle);
+    const domTotal = handle ? readFollowingCount(handle) : 0;
     Object.assign(SC, { t0: Date.now(), count: 0, total: domTotal || S.st.lastCount || 0, note: '' });
     setScanningUI(true);
     setProg('正在读取关注列表…');
     drawProgress();
     // 快速模式在任何页面都能用；只有快速模式失败时才需要去关注页滚动
-    const r = await callPage('scan', { viewerId, allowScroll: onFollowingPage, expectTotal: SC.total });
+    const r = await callPage('scan', {
+      viewerId,
+      screenName: handle || '',
+      allowScroll: onFollowingPage,
+      expectTotal: SC.total,
+    });
     if (token !== SC.token) return; // 已经被强制停止，结果作废
     setScanningUI(false);
     if (r.needScroll) {
+      if (!target) {
+        return setProg('快速模式不可用（' + (r.fastErr || '未知原因') + '），请先打开你的关注页再点开始扫描');
+      }
       sessionStorage.setItem('xmf_autoscan', '1');
       setProg('快速模式不可用（' + (r.fastErr || '未知原因') + '），正在打开关注页改用滚动读取…');
       setTimeout(() => (location.href = target), 800);
@@ -1117,6 +1256,7 @@
     const loaded = await load();
     if (!loaded) return;
     S.st = fixZeroCounts(loaded);
+    if (S.st.handle) cachedHandle = S.st.handle;
     if (XmfAge.backfillFirstSeen(S.st.nonFollowback, S.st.lastScanAt)) save();
 
     // 开关：点浏览器工具栏上的插件图标切换，关闭时页面上不显示任何东西
@@ -1159,7 +1299,7 @@
       sessionStorage.removeItem('xmf_autoscan');
       togglePanel(true);
       setProg('等待关注列表加载…');
-      await waitFor('[data-testid="UserCell"]', 15000);
+      await waitFor('[data-testid="UserCell"], main li button[aria-label], main li a[href^="/"]', 15000);
       await sleep(1000);
       startScan();
     }
